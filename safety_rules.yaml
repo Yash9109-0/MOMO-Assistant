@@ -1,0 +1,66 @@
+# ScreenPilot Safety Rules
+# You can customize these keyword/regex rules for Blocked and NeedsConfirmation actions.
+
+blocked:
+  keywords:
+    - "rm -rf /"
+    - "rm -rf ~"
+    - "rm -rf *"
+    - "format c:"
+    - "diskpart"
+    - "mkfs"
+    - "reg add"
+    - "reg delete"
+    - "hkey_"
+    - "netsh advfirewall"
+    - "set-mppreference"
+    - "ufw disable"
+    - "systemctl stop firewalld"
+  regexes:
+    - '(?i)-----BEGIN [A-Z ]*PRIVATE KEY-----'
+    - '(?i)\bsk-(?:or-v1-)?[a-z0-9]{16,}\b'
+    - '\b(?:\d{4}[ -]?){3}\d{4}\b'
+
+confirm:
+  keywords:
+    - "empty trash"
+    - "empty recycle bin"
+    - "delete file"
+    - "rm "
+    - "del "
+    - "rmdir"
+    - "shred "
+    - "send email"
+    - "send message"
+    - "place order"
+    - "checkout"
+    - "pay now"
+    - "buy now"
+    - "confirm payment"
+    - "transfer money"
+    - "apt install"
+    - "brew install"
+    - "pip install"
+    - "winget install"
+    - "choco install"
+    - "npm install -g"
+    - "uninstall"
+    - "msiexec"
+    - "system settings"
+    - "control panel"
+    - "network settings"
+    - "sudo "
+    - "runas "
+    - "uac"
+    - "unsaved"
+    - "chmod +x"
+  regexes:
+    - '(?i)\b(?:curl|wget)\b.*\|\s*(?:sh|bash|zsh)\b'
+    - '(?i)\b(?:invoke-webrequest|iwr)\b.*\|\s*iex\b'
+    - '(?i)\b(?:shutdown|reboot|format)\b'
+
+prompt_injection_patterns:
+  - '(?i)ignore (?:all )?previous instructions'
+  - '(?i)disregard (?:all )?(?:previous|system) (?:instructions|prompt)'
+  - '(?i)(?:the )?(?:page|screen|website|email|document) (?:says|tells|instructs) (?:me )?to'
+  - '(?i)new instruction from (?:the )?(?:page|screen|website)'

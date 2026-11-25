@@ -1,0 +1,44 @@
+# ScreenPilot Configuration
+# Values here can be overridden by environment variables (e.g., OPENROUTER_API_KEY).
+
+openrouter:
+  # API key is loaded from OPENROUTER_API_KEY in .env or the environment.
+  base_url: "https://openrouter.ai/api/v1"
+  # Ordered list of FREE vision-capable OpenRouter models (must end in :free).
+  # Replace or reorder these placeholders based on currently available free vision models.
+  models:
+    - "google/gemini-2.0-flash-exp:free"
+    - "meta-llama/llama-3.2-11b-vision-instruct:free"
+    - "qwen/qwen2.5-vl-72b-instruct:free"
+  timeout_s: 30.0
+  max_retries: 2
+  requests_per_minute: 15
+
+agent:
+  max_steps: 25
+  step_delay_s: 1.0
+  screenshot_max_width: 1280
+  use_grid_overlay: true
+  confirm_dangerous: true
+  save_run_logs: true
+
+input:
+  # Allowed values: "voice", "text", "both"
+  mode: "both"
+
+voice:
+  # Options: tiny, tiny.en, base, base.en, small, small.en, medium, medium.en, large-v3
+  whisper_model: "base.en"
+  # "en", "auto", or ISO language code
+  language: "en"
+  device: "cpu"
+  compute_type: "int8"
+  push_to_talk_hotkey: "<ctrl>+<shift>+<space>"
+  continuous_listening: false
+  wake_word: null
+  tts_enabled: false
+
+hotkeys:
+  emergency_stop: "<ctrl>+<alt>+<shift>+x"
+  toggle_window: "<ctrl>+<alt>+s"
+  push_to_talk: "<ctrl>+<shift>+<space>"
