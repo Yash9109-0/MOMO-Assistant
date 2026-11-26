@@ -11,10 +11,51 @@ from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
 DEFAULT_FREE_VISION_MODELS: list[str] = [
-    "google/gemini-2.0-flash-exp:free",
-    "meta-llama/llama-3.2-11b-vision-instruct:free",
-    "qwen/qwen2.5-vl-72b-instruct:free",
+    "nvidia/nemotron-3.5-super-vl:free",
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+    "inclusionai/ling-3.2-flash:free",
+    "particle-ai/particle-1:free",
+    "google/gemma-4-26b-a4b-it:free",
+    "google/gemma-4-31b-it:free",
+    "openrouter/free",
 ]
+
+
+HardwareProfile = Literal["low_vram", "standard", "high_vram"]
+
+
+class OllamaSettings(BaseModel):
+    """Settings for local unlimited inference via Ollama."""
+
+    enabled: bool = True
+    base_url: str = "http://localhost:11434"
+    preferred_models: list[str] = Field(
+        default_factory=lambda: ["qwen2.5vl:3b", "gemma3:4b"]
+    )
+    timeout_s: float = Field(default=180.0, gt=0)
+    keep_alive: str = "10m"
+    num_ctx: int = Field(default=3072, ge=512)
+    num_predict: int = Field(default=400, ge=64)
+    temperature: float = Field(default=0.1, ge=0.0, le=2.0)
+    max_tokens: int = Field(default=400, ge=64)
+    screenshot_max_width: int = Field(default=960, ge=320)
+
+
+class CustomProviderSettings(BaseModel):
+    """Settings for an additional OpenAI-compatible provider (e.g., Groq, Gemini, Mistral)."""
+
+    name: str
+    base_url: str
+    api_key: str = ""
+    models: list[str] = Field(default_factory=list)
+    timeout_s: float = Field(default=30.0, gt=0)
+
+
+class ModelRoute(BaseModel):
+    """An ordered `(provider, model)` routing entry."""
+
+    provider: str
+    model: str
 
 
 class OpenRouterSettings(BaseModel):
@@ -33,10 +74,11 @@ class AgentSettings(BaseModel):
 
     max_steps: int = Field(default=25, ge=1)
     max_tasks_per_hour: int = Field(default=20, ge=1)
-    step_delay_s: float = Field(default=1.0, ge=0.0)
-    screenshot_max_width: int = Field(default=1280, ge=320)
+    step_delay_s: float = Field(default=0.15, ge=0.0)
+    screenshot_max_width: int = Field(default=1024, ge=320)
     use_grid_overlay: bool = True
     confirm_dangerous: bool = True
+    confirm_before_task: bool = False
     save_run_logs: bool = True
 
 
@@ -65,9 +107,9 @@ class VoiceSettings(BaseModel):
     compute_type: str = "int8"
     model_dir: str = "models/whisper"
     push_to_talk_hotkey: str = "<ctrl>+<shift>+<space>"
-    continuous_listening: bool = False
+    continuous_listening: bool = True
     wake_word: str | None = None
-    tts_enabled: bool = False
+    tts_enabled: bool = True
 
 
 class HotkeysSettings(BaseModel):
@@ -113,7 +155,11 @@ class SafetySettings(BaseModel):
 class Settings(BaseModel):
     """Root application settings for ScreenPilot."""
 
+    hardware_profile: HardwareProfile = "low_vram"
     openrouter: OpenRouterSettings = Field(default_factory=OpenRouterSettings)
+    ollama: OllamaSettings = Field(default_factory=OllamaSettings)
+    custom_providers: list[CustomProviderSettings] = Field(default_factory=list)
+    routes: list[ModelRoute] = Field(default_factory=list)
     agent: AgentSettings = Field(default_factory=AgentSettings)
     input: InputSettings = Field(default_factory=InputSettings)
     voice: VoiceSettings = Field(default_factory=VoiceSettings)
@@ -126,8 +172,21 @@ def _apply_env_overrides(data: dict[str, Any]) -> dict[str, Any]:
     """Apply environment variable overrides onto raw settings dictionary."""
     merged: dict[str, Any] = {
         section: dict(data.get(section) or {})
-        for section in ("openrouter", "agent", "input", "voice", "hotkeys", "ui", "safety")
+        for section in (
+            "openrouter",
+            "ollama",
+            "agent",
+            "input",
+            "voice",
+            "hotkeys",
+            "ui",
+            "safety",
+        )
     }
+    if "custom_providers" in data:
+        merged["custom_providers"] = data["custom_providers"] or []
+    if "routes" in data:
+        merged["routes"] = data["routes"] or []
 
     if api_key := os.getenv("OPENROUTER_API_KEY"):
         merged["openrouter"]["api_key"] = api_key
@@ -164,6 +223,19 @@ def _apply_env_overrides(data: dict[str, Any]) -> dict[str, Any]:
     return merged
 
 
+def apply_hardware_profile(settings: Settings) -> Settings:
+    """Apply hardware-profile defaults (e.g. `low_vram` for 4 GB VRAM / 8 GB RAM)."""
+    if settings.hardware_profile == "low_vram":
+        settings.voice.device = "cpu"
+        settings.voice.compute_type = "int8"
+        if not settings.ollama.preferred_models:
+            settings.ollama.preferred_models = ["qwen2.5vl:3b", "gemma3:4b"]
+    elif settings.hardware_profile == "high_vram":
+        settings.ollama.screenshot_max_width = max(settings.ollama.screenshot_max_width, 1280)
+        settings.ollama.num_ctx = max(settings.ollama.num_ctx, 4096)
+    return settings
+
+
 def load_settings(
     settings_path: str | Path = "settings.yaml",
     env_path: str | Path | None = ".env",
@@ -189,7 +261,7 @@ def load_settings(
                 raw_data = loaded
 
     merged = _apply_env_overrides(raw_data)
-    settings = Settings.model_validate(merged)
+    settings = apply_hardware_profile(Settings.model_validate(merged))
     if not settings.openrouter.api_key:
         settings.openrouter.api_key = load_api_key_from_keyring()
     return settings

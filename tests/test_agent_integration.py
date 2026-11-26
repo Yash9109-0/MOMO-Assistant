@@ -50,6 +50,7 @@ def _make_settings() -> Settings:
     s.openrouter.requests_per_minute = 120
     s.agent.step_delay_s = 0.0
     s.agent.max_steps = 6
+    s.agent.confirm_before_task = False
     s.agent.save_run_logs = False
     s.safety.pause_on_sensitive_window = False
     return s
@@ -293,3 +294,120 @@ async def test_agent_stop_sensitive_blocked_injection_and_max_steps(
 
 async def _async_str(val: str) -> str:
     return val
+
+
+async def test_agent_stuck_loop_stops_early_and_confirm_before_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Agent stops after 5 identical clicks and asks permission if confirm_before_task=True."""
+    mock_pg = MagicMock()
+    monkeypatch.setattr("screenpilot.control.executor.pyautogui", mock_pg)
+    monkeypatch.setattr("screenpilot.core.agent.get_active_window_title", lambda: "Spotify")
+
+    same_click = json.dumps(
+        {
+            "thought": "Clicking play.",
+            "status": "continue",
+            "actions": [{"type": "click", "x": 500, "y": 934, "button": "left", "clicks": 1}],
+        }
+    )
+    settings = _make_settings()
+    settings.agent.max_steps = 15
+    settings.agent.confirm_before_task = True
+    client = OpenRouterClient(
+        settings.openrouter,
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(200, json={"choices": [{"message": {"content": same_click}}]})
+        ),
+    )
+    confirm_calls: list[str] = []
+
+    async def fake_confirm(_action: object, desc: str) -> bool:
+        confirm_calls.append(desc)
+        return True
+
+    agent = Agent(
+        settings,
+        FakeCapturer(),
+        Planner(ModelRouter(settings.openrouter, client=client)),
+        Executor(move_duration=0.0, pause_s=0.0),
+        callbacks=AgentCallbacks(on_confirm_action=fake_confirm),
+    )
+    res = await agent.run("Play music")
+    await client.aclose()
+
+    assert len(confirm_calls) == 1
+    assert "May I proceed with: Play music?" in confirm_calls[0]
+    assert "5 times without progress" in res
+
+
+async def test_agent_rejects_bogus_local_need_user(monkeypatch: pytest.MonkeyPatch) -> None:
+    """If local model says 'Please switch to Chrome' (need_user), Agent escalates and completes."""
+    mock_pg = MagicMock()
+    mock_popen = MagicMock()
+    monkeypatch.setattr("screenpilot.control.executor.pyautogui", mock_pg)
+    monkeypatch.setattr("screenpilot.control.executor.subprocess.Popen", mock_popen)
+    monkeypatch.setattr("screenpilot.core.agent.get_active_window_title", lambda: "Desktop")
+
+    from screenpilot.config import OllamaSettings
+    from screenpilot.llm.model_router import RouteEntry
+    from screenpilot.llm.providers import OllamaProvider
+
+    def ollama_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": [{"name": "qwen2.5vl:3b"}]})
+        out = json.dumps(
+            {
+                "thought": "Asking user to switch to Chrome.",
+                "status": "need_user",
+                "message": "Please switch to the Chrome window.",
+                "actions": [],
+            }
+        )
+        return httpx.Response(200, json={"choices": [{"message": {"content": out}}]})
+
+    cloud_replies = [
+        json.dumps(
+            {
+                "thought": "Opening Chrome directly.",
+                "status": "continue",
+                "actions": [{"type": "open_app", "name": "chrome"}],
+            }
+        ),
+        json.dumps(
+            {
+                "thought": "Chrome is open.",
+                "status": "done",
+                "message": "Opened Chrome.",
+                "actions": [],
+            }
+        ),
+    ]
+    c_idx = 0
+
+    def or_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal c_idx
+        if req.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": []})
+        out = cloud_replies[c_idx]
+        c_idx += 1
+        return httpx.Response(200, json={"choices": [{"message": {"content": out}}]})
+
+    s = _make_settings()
+    ollama = OllamaProvider(OllamaSettings(), transport=httpx.MockTransport(ollama_handler))
+    or_client = OpenRouterClient(s.openrouter, transport=httpx.MockTransport(or_handler))
+    router = ModelRouter(
+        s.openrouter,
+        client=or_client,
+        ollama_provider=ollama,
+        routes=[RouteEntry("ollama", "qwen2.5vl:3b"), RouteEntry("openrouter", "fake/vision:free")],
+    )
+    agent = Agent(s, FakeCapturer(), Planner(router), Executor(move_duration=0.0, pause_s=0.0))
+    try:
+        res = await agent.run("Can you open Chrome?")
+    finally:
+        await or_client.aclose()
+        await ollama.aclose()
+
+    assert res == "Opened Chrome."
+    assert mock_popen.called

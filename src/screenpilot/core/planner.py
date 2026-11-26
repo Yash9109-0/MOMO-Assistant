@@ -22,18 +22,22 @@ class Planner:
         goal: str,
         frame: CapturedFrame,
         history: Sequence[str],
+        *,
+        escalate_to_cloud: bool = False,
     ) -> ModelReply:
-        """Request the next plan step from the VLM, retrying once on JSON parse errors."""
+        """Request the next plan step from the VLM, escalating local failures to cloud."""
         messages = build_messages(
             goal=goal,
             frame=frame,
             history=history,
             system_prompt=self.system_prompt,
         )
-        raw = await self.router.chat(messages)
+        was_local = self.router.last_working_is_local
+        raw = await self.router.chat(messages, prefer_cloud=escalate_to_cloud)
         try:
             return parse_model_reply(raw)
         except ModelReplyParseError as exc:
+            escalate = (not escalate_to_cloud) and (was_local or self.router.last_working_is_local)
             correction_messages = list(messages) + [
                 {"role": "assistant", "content": raw},
                 {
@@ -44,5 +48,8 @@ class Planner:
                     ),
                 },
             ]
-            retry_raw = await self.router.chat(correction_messages)
+            retry_raw = await self.router.chat(
+                correction_messages if not escalate else messages,
+                prefer_cloud=escalate,
+            )
             return parse_model_reply(retry_raw)

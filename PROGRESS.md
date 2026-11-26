@@ -60,7 +60,19 @@
 ## Final Status
 - All core subsystems (`screen`, `control`, `llm`, `core`, `voice`, `ui`), onboarding wizard, safety/privacy guardrails, packaging specs, CI, and documentation are implemented and verified.
 - Core module coverage (`schema`, `coords`, `safety`, `model_router`, `agent`) is >= 80% across the board.
+
+## Bug Fixes
+- **No reply / `QObject::setParent` thread error + 404 default models**:
+  - **Root cause**: (1) `w.error_occurred` and `vb.error_occurred` in `chat_window.py` were connected to Python `lambda`s without a `QObject` receiver, causing PySide6 to invoke `add_agent_bubble` / `add_step_line` on the worker thread instead of the UI thread (`QObject::setParent: Cannot set parent, new parent is in a different thread`). (2) The 3 default `:free` vision models in `settings.yaml` / `config.py` returned HTTP 404 on OpenRouter.
+  - **Fix**: Replaced those `lambda` connections with `@Slot(str)` methods (`_on_worker_error`, `_on_voice_error`) on `ChatWindow`, updated `DEFAULT_FREE_VISION_MODELS` and `settings.yaml` to currently live free vision models (`google/gemma-4-26b-a4b-it:free`, `google/gemma-4-31b-it:free`, `nvidia/nemotron-3.5-super-vl:free`, `openrouter/free`), and added `test_chat_window_worker_error_renders_on_ui_thread` in `tests/test_ui.py`.
+  - **Verify**: Run `.venv\Scripts\pytest.exe -v`, `.venv\Scripts\ruff.exe check .`, and `.venv\Scripts\python.exe -m screenpilot`.
 - Implement `voice/` and `ui/`.
 
 ## Known Issues
 - Live `mss` screen capture (`BitBlt`) raises `ScreenShotError: Access is denied` in locked or non-interactive Windows sessions (such as automated CI/headless environments); use `--synthetic` in `screenpilot.screen.debug` when no interactive display session is available.
+- **LLM Multi-Provider, Ollama & Intent Routing (`llm/`)**:
+  - `llm/providers.py`: `LLMProvider` protocol, `OpenRouterProvider`, `OllamaProvider` (`/api/tags`, `/api/show` vision detection, `180s` timeout, `keep_alive: 10m`), and `GenericOpenAICompatibleProvider`.
+  - `llm/openrouter_client.py` & `llm/model_router.py`: Error classification (`429` exponential 20s->300s / daily reset, `404` ZDR session disable + single notice, `404` model-not-found pruning, `401` invalid key), startup `/models` pruning with `openrouter/free` last, and `AllModelsFailedError` recovery timing + auto-retry.
+  - `llm/intent.py` & `ui/chat_window.py`: Rule-based + text-only LLM intent classifier so casual chat skips screenshots and the agent loop.
+  - `ui/settings_dialog.py`: Added Ollama URL + Test button and drag-to-reorder model list.
+  - `README.md`: Added "Unlimited Free Mode with Ollama (Local)" section.

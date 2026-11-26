@@ -133,8 +133,12 @@ class SpeechToText:
         segments, _info = model.transcribe(
             audio.astype(np.float32),
             language=language,
-            beam_size=2,
+            beam_size=1,
             vad_filter=True,
+            initial_prompt=(
+                "Hey Momo, open Spotify, open Chrome, open calculator, "
+                "search, click, type, stop, yes, no."
+            ),
         )
         raw_text = " ".join(getattr(seg, "text", "") for seg in segments)
         return clean_transcript(raw_text)

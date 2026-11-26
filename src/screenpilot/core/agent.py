@@ -42,6 +42,13 @@ class AgentCallbacks:
     on_model_update: Callable[[str, int], None] | None = None
 
 
+def _action_signature(action: Action) -> str:
+    """Return a coarse signature for detecting repeated stuck actions."""
+    if action.type == "click":
+        return f"click:{action.button}:{round(action.x / 20)}:{round(action.y / 20)}"
+    return f"{action.type}:{describe_action(action)}"
+
+
 class Agent:
     """Runs the observe -> plan -> act -> verify loop within safety and step limits."""
 
@@ -120,9 +127,14 @@ class Agent:
         self._stop_requested = False
         self._paused = False
         self._stop_event = asyncio.Event()
+        await self.planner.router.initialize()
         history = RunHistory(save_run_logs=self.settings.agent.save_run_logs)
         zoomed_frame: CapturedFrame | None = None
         current_goal = goal
+        task_confirmed = not self.settings.agent.confirm_before_task
+        recent_signatures: list[str] = []
+        escalate_next_step = False
+        local_need_user_retries = 0
 
         try:
             for step_idx in range(1, self.settings.agent.max_steps + 1):
@@ -153,34 +165,67 @@ class Agent:
 
                 if self.callbacks.on_hide_window is not None:
                     self.callbacks.on_hide_window()
-                    await self._interruptible_sleep(0.15)
+                    await self._interruptible_sleep(0.05)
 
                 frame = zoomed_frame or self.capturer.capture_screen()
                 zoomed_frame = None
 
                 obs_image = blur_regions(frame.image, self.settings.safety.blur_regions)
+                local_max_w = self.settings.ollama.screenshot_max_width
+                if (
+                    self.settings.ollama.enabled
+                    and not escalate_next_step
+                    and obs_image.width > local_max_w
+                ):
+                    ratio = local_max_w / obs_image.width
+                    obs_image = obs_image.resize(
+                        (local_max_w, max(1, round(obs_image.height * ratio)))
+                    )
                 if self.settings.agent.use_grid_overlay:
                     obs_image = draw_grid(obs_image)
 
                 obs_frame = CapturedFrame(
                     image=obs_image,
                     original_size=frame.original_size,
-                    scaled_size=frame.scaled_size,
+                    scaled_size=obs_image.size,
                     monitor_offset=frame.monitor_offset,
                     scale_factor=frame.scale_factor,
                     timestamp=frame.timestamp,
                 )
 
                 self._emit_status("Thinking")
-                reply = await self.planner.plan(current_goal, obs_frame, history.steps)
+                use_cloud_step = escalate_next_step
+                escalate_next_step = False
+                try:
+                    reply = await self.planner.plan(
+                        current_goal,
+                        obs_frame,
+                        history.steps,
+                        escalate_to_cloud=use_cloud_step,
+                    )
+                except Exception:
+                    if use_cloud_step:
+                        reply = await self.planner.plan(
+                            current_goal,
+                            obs_frame,
+                            history.steps,
+                            escalate_to_cloud=False,
+                        )
+                    else:
+                        raise
 
                 if self.callbacks.on_model_update is not None:
                     model_name = self.planner.router.last_working_model or "auto"
-                    self.callbacks.on_model_update(model_name, self.planner.router.daily_requests)
+                    tag = "local" if self.planner.router.last_working_is_local else "free cloud"
+                    self.callbacks.on_model_update(
+                        f"{model_name} ({tag})", self.planner.router.daily_requests
+                    )
 
+                action_summary = ", ".join(describe_action(a) for a in reply.actions) or "none"
                 history.add_step(
                     step_idx,
-                    f"Step {step_idx} ({reply.status}): {reply.thought}",
+                    f"Step {step_idx} ({reply.status}): {reply.thought} "
+                    f"[actions: {action_summary}]",
                     frame=obs_frame,
                     payload=reply.model_dump(mode="json"),
                 )
@@ -204,6 +249,30 @@ class Agent:
 
                 if reply.status == "need_user":
                     question = reply.message or "Input required to continue."
+                    sensitive_q = any(
+                        tok in question.lower()
+                        for tok in (
+                            "password",
+                            "2fa",
+                            "otp",
+                            "pin",
+                            "payment",
+                            "card",
+                            "delete",
+                            "confirm",
+                        )
+                    )
+                    if self.planner.router.last_working_is_local and not sensitive_q:
+                        local_need_user_retries += 1
+                        history.add_step(
+                            step_idx,
+                            "System hint: Do NOT return status='need_user' or ask the user to "
+                            "open/switch/click. Output status='continue' with open_app, open_url, "
+                            "key, or click yourself.",
+                        )
+                        if local_need_user_retries >= 2:
+                            escalate_next_step = True
+                        continue
                     if self.callbacks.on_show_window is not None:
                         self.callbacks.on_show_window()
                     self._emit_status("Waiting for you")
@@ -219,6 +288,27 @@ class Agent:
                     continue
 
                 self._emit_status("Acting")
+                if not task_confirmed and reply.actions:
+                    first_desc = describe_action(reply.actions[0])
+                    if self.callbacks.on_show_window is not None:
+                        self.callbacks.on_show_window()
+                    self._emit_status("Waiting for you")
+                    approved = (
+                        await self.callbacks.on_confirm_action(
+                            reply.actions[0],
+                            f"May I proceed with: {goal}?\nFirst step: {first_desc}",
+                        )
+                        if self.callbacks.on_confirm_action is not None
+                        else True
+                    )
+                    if not approved or self._stop_requested:
+                        self._emit_message("Cancelled at your request.")
+                        return "Cancelled at your request."
+                    task_confirmed = True
+                    if self.callbacks.on_hide_window is not None:
+                        self.callbacks.on_hide_window()
+                        await self._interruptible_sleep(0.1)
+
                 ctx = SafetyContext(
                     thought=reply.thought,
                     active_window_title=get_active_window_title(),
@@ -257,6 +347,25 @@ class Agent:
                             await self._interruptible_sleep(0.1)
 
                     self._emit_step(desc)
+                    sig = _action_signature(action)
+                    recent_signatures.append(sig)
+                    if len(recent_signatures) >= 5 and len(set(recent_signatures[-5:])) == 1:
+                        stuck_msg = (
+                            f"I tried '{desc}' 5 times without progress, so I paused. "
+                            "How would you like me to proceed?"
+                        )
+                        self._emit_message(stuck_msg)
+                        return stuck_msg
+                    if len(recent_signatures) >= 2 and len(set(recent_signatures[-2:])) == 1:
+                        if self.planner.router.last_working_is_local:
+                            escalate_next_step = True
+                    if len(recent_signatures) >= 3 and len(set(recent_signatures[-3:])) == 1:
+                        history.add_step(
+                            step_idx,
+                            "System hint: You repeated the same action 3 times with no change. "
+                            "Try a keyboard shortcut, screenshot_zoom, or ask the user.",
+                        )
+
                     if isinstance(action, ScreenshotZoomAction):
                         zoomed_frame = zoom_refine(frame, action.cell)
                         continue

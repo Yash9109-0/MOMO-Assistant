@@ -6,7 +6,7 @@ import pytest
 
 from screenpilot.config import VoiceSettings
 from screenpilot.control.keys import get_shortcuts_for_os
-from screenpilot.control.platform_utils import resolve_app_candidates
+from screenpilot.control.platform_utils import check_low_ram_warning, resolve_app_candidates
 from screenpilot.llm.prompts import build_system_prompt
 from screenpilot.voice.stt import SpeechToText
 
@@ -49,3 +49,13 @@ def test_stt_offline_error_message() -> None:
 
     with pytest.raises(RuntimeError, match="offline on first run"):
         stt.transcribe(np.ones(1600, dtype=np.float32))
+
+
+def test_low_ram_warning(monkeypatch: pytest.MonkeyPatch) -> None:
+    """check_low_ram_warning triggers below 1.5 GB free RAM and stays silent above."""
+    monkeypatch.setattr("screenpilot.control.platform_utils.get_free_ram_gb", lambda: 1.1)
+    warn = check_low_ram_warning(1.5)
+    assert warn is not None and "1.10 GB" in warn
+
+    monkeypatch.setattr("screenpilot.control.platform_utils.get_free_ram_gb", lambda: 3.5)
+    assert check_low_ram_warning(1.5) is None

@@ -10,6 +10,7 @@ import numpy as np
 import sounddevice as sd
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -34,6 +35,7 @@ from screenpilot.config import OpenRouterSettings, Settings, save_api_key, save_
 from screenpilot.core.history import delete_all_logs
 from screenpilot.llm.model_router import fetch_free_vision_models
 from screenpilot.llm.openrouter_client import OpenRouterClient
+from screenpilot.llm.providers import OLLAMA_SETUP_HINT, OllamaProvider
 from screenpilot.voice.recorder import list_input_devices
 
 
@@ -119,6 +121,17 @@ class SettingsDialog(QDialog):
         key_row.addWidget(self.test_key_btn)
         form.addRow("OpenRouter API Key:", key_row)
 
+        ollama_row = QHBoxLayout()
+        self.ollama_url_edit = QLineEdit(self._settings.ollama.base_url)
+        test_ollama_btn = QPushButton("Test Ollama")
+        test_ollama_btn.clicked.connect(self._on_test_ollama)
+        bench_ollama_btn = QPushButton("Benchmark local model")
+        bench_ollama_btn.clicked.connect(self._on_benchmark_ollama)
+        ollama_row.addWidget(self.ollama_url_edit)
+        ollama_row.addWidget(test_ollama_btn)
+        ollama_row.addWidget(bench_ollama_btn)
+        form.addRow("Ollama URL:", ollama_row)
+
         self.max_steps_spin = QSpinBox()
         self.max_steps_spin.setRange(1, 200)
         self.max_steps_spin.setValue(self._settings.agent.max_steps)
@@ -132,8 +145,9 @@ class SettingsDialog(QDialog):
         form.addRow("Step delay (s):", self.step_delay_spin)
         layout.addLayout(form)
 
-        layout.addWidget(QLabel("Free Vision Models (fallback order):"))
+        layout.addWidget(QLabel("Free Vision Models (drag to reorder):"))
         self.models_list = QListWidget()
+        self.models_list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
         self.models_list.addItems(self._settings.openrouter.models)
         layout.addWidget(self.models_list)
 
@@ -208,10 +222,13 @@ class SettingsDialog(QDialog):
 
         self.confirm_dangerous_chk = QCheckBox("Confirm dangerous actions before executing")
         self.confirm_dangerous_chk.setChecked(self._settings.agent.confirm_dangerous)
+        self.confirm_before_task_chk = QCheckBox("Ask permission before starting any task")
+        self.confirm_before_task_chk.setChecked(self._settings.agent.confirm_before_task)
         self.save_logs_chk = QCheckBox("Save per-run screenshots and JSON logs")
         self.save_logs_chk.setChecked(self._settings.agent.save_run_logs)
 
         layout.addWidget(self.confirm_dangerous_chk)
+        layout.addWidget(self.confirm_before_task_chk)
         layout.addWidget(self.save_logs_chk)
         layout.addWidget(QLabel("Blocked apps (one per line):"))
         self.blocked_apps_edit = QPlainTextEdit("\n".join(self._settings.safety.blocked_apps))
@@ -286,6 +303,64 @@ class SettingsDialog(QDialog):
             return
         self.models_list.clear()
         self.models_list.addItems(models)
+
+    def _on_test_ollama(self) -> None:
+        from screenpilot.config import OllamaSettings
+
+        cfg = OllamaSettings(
+            base_url=self.ollama_url_edit.text().strip() or "http://localhost:11434"
+        )
+
+        async def _probe() -> tuple[bool, list[str]]:
+            prov = OllamaProvider(cfg)
+            try:
+                running = await prov.is_running()
+                if not running:
+                    return False, []
+                models = await prov.list_models()
+                labels = [
+                    f"{m.name} ({'vision' if m.supports_vision else 'text-only'})" for m in models
+                ]
+                return True, labels
+            finally:
+                await prov.aclose()
+
+        running, labels = asyncio.run(_probe())
+        if not running:
+            QMessageBox.information(self, "Ollama Status", OLLAMA_SETUP_HINT)
+            return
+        if not labels:
+            QMessageBox.information(self, "Ollama Status", OLLAMA_SETUP_HINT)
+            return
+        QMessageBox.information(
+            self,
+            "Ollama Connected",
+            "Installed Ollama models:\n" + "\n".join(f"- {lb}" for lb in labels),
+        )
+
+    def _on_benchmark_ollama(self) -> None:
+        from screenpilot.config import OllamaSettings
+        from screenpilot.llm.providers import benchmark_ollama_model
+
+        cfg = OllamaSettings(
+            base_url=self.ollama_url_edit.text().strip() or "http://localhost:11434",
+            preferred_models=self._settings.ollama.preferred_models,
+            num_ctx=self._settings.ollama.num_ctx,
+            num_predict=self._settings.ollama.num_predict,
+            temperature=self._settings.ollama.temperature,
+            screenshot_max_width=self._settings.ollama.screenshot_max_width,
+        )
+        res = asyncio.run(benchmark_ollama_model(cfg))
+        if not res["ok"]:
+            QMessageBox.warning(self, "Benchmark Failed", str(res["error"]))
+            return
+        QMessageBox.information(
+            self,
+            "Local Model Benchmark",
+            f"Model: {res['model']}\n"
+            f"Average: {res['avg_s']:.2f} s/step (3 steps)\n"
+            f"JSON validity rate: {res['valid_pct']:.0f}% ({res['valid_count']}/3)",
+        )
 
     def _on_test_api_key(self) -> None:
         key = self.api_key_edit.text().strip()
@@ -371,9 +446,11 @@ class SettingsDialog(QDialog):
         if models:
             s.openrouter.models = models
 
+        s.ollama.base_url = self.ollama_url_edit.text().strip() or "http://localhost:11434"
         s.agent.max_steps = self.max_steps_spin.value()
         s.agent.step_delay_s = self.step_delay_spin.value()
         s.agent.confirm_dangerous = self.confirm_dangerous_chk.isChecked()
+        s.agent.confirm_before_task = self.confirm_before_task_chk.isChecked()
         s.agent.save_run_logs = self.save_logs_chk.isChecked()
 
         s.voice.whisper_model = self.whisper_combo.currentText()  # type: ignore[assignment]

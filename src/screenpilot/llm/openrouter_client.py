@@ -30,9 +30,24 @@ class OpenRouterPermissionError(OpenRouterError):
 class OpenRouterRateLimitError(OpenRouterError):
     """Raised on HTTP 429 rate limits."""
 
-    def __init__(self, message: str, retry_after_s: float | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        retry_after_s: float | None = None,
+        *,
+        is_daily_limit: bool = False,
+    ) -> None:
         super().__init__(message)
         self.retry_after_s = retry_after_s
+        self.is_daily_limit = is_daily_limit
+
+
+class OpenRouterZDRError(OpenRouterError):
+    """Raised on HTTP 404 due to OpenRouter ZDR / guardrail / data policy settings."""
+
+
+class OpenRouterModelNotFoundError(OpenRouterError):
+    """Raised on HTTP 404 when a model ID does not exist or is no longer served."""
 
 
 class OpenRouterServerError(OpenRouterError):
@@ -64,11 +79,13 @@ def _parse_retry_after(headers: httpx.Headers) -> float | None:
     if reset:
         try:
             val = float(reset)
+            if val > 1_000_000_000_000:
+                val /= 1000.0
             if val > 1_000_000_000:
                 import time
 
-                return max(0.0, val - time.time())
-            return max(0.0, val)
+                return min(300.0, max(0.0, val - time.time()))
+            return min(300.0, max(0.0, val))
         except ValueError:
             pass
     return None
@@ -188,23 +205,33 @@ class OpenRouterClient:
 
             status = response.status_code
             if status == 401:
-                raise OpenRouterAuthError(
-                    "OpenRouter authentication failed (HTTP 401). Check your OPENROUTER_API_KEY."
-                )
+                raise OpenRouterAuthError("Invalid OpenRouter API key")
             if status in (402, 403):
                 raise OpenRouterPermissionError(
                     f"OpenRouter access denied or quota exhausted (HTTP {status})."
                 )
             if status == 429:
                 retry_after = _parse_retry_after(response.headers)
-                last_error = OpenRouterRateLimitError(
-                    f"OpenRouter rate limit exceeded for {model!r} (HTTP 429).",
-                    retry_after_s=retry_after,
+                detail = _safe_extract_error_message(response)
+                is_daily = any(
+                    tok in detail.lower()
+                    for tok in ("daily", "per day", "free-models-per-day", "per-day")
                 )
-                if attempt + 1 < max_attempts:
-                    await self._sleep(self._compute_backoff(attempt, retry_after))
-                    continue
-                raise last_error
+                raise OpenRouterRateLimitError(
+                    f"OpenRouter rate limit exceeded for {model!r} (HTTP 429): {detail}",
+                    retry_after_s=retry_after,
+                    is_daily_limit=is_daily,
+                )
+            if status == 404:
+                detail = _safe_extract_error_message(response)
+                lowered = detail.lower()
+                if any(tok in lowered for tok in ("zdr", "guardrail", "data policy")):
+                    raise OpenRouterZDRError(
+                        f"OpenRouter privacy/ZDR policy blocked {model!r}: {detail}"
+                    )
+                raise OpenRouterModelNotFoundError(
+                    f"OpenRouter model {model!r} not found or unavailable (HTTP 404): {detail}"
+                )
             if status >= 500:
                 last_error = OpenRouterServerError(
                     f"OpenRouter server error (HTTP {status}) for model {model!r}."

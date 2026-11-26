@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QTimer
+from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QTimer, Slot
 from PySide6.QtGui import QKeySequence, QMouseEvent, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -23,10 +23,11 @@ from PySide6.QtWidgets import (
 
 from screenpilot.config import Settings
 from screenpilot.control.executor import Executor
-from screenpilot.control.platform_utils import check_platform_permissions
+from screenpilot.control.platform_utils import check_low_ram_warning, check_platform_permissions
 from screenpilot.core.agent import Agent, AgentCallbacks
 from screenpilot.core.planner import Planner
-from screenpilot.llm.model_router import ModelRouter
+from screenpilot.llm.intent import classify_intent
+from screenpilot.llm.model_router import ModelRouter, RouteEntry
 from screenpilot.llm.openrouter_client import OpenRouterClient
 from screenpilot.screen.capture import MssScreenCapturer
 from screenpilot.ui.settings_dialog import SettingsDialog
@@ -104,6 +105,7 @@ class ChatWindow(QMainWindow):
         self._running = False
         self._paused = False
         self._waiting_for_user = False
+        self._pending_goal: str | None = None
         self._active_confirm_dialog: ConfirmActionDialog | None = None
         self._text_override_shown = False
         models = settings.openrouter.models
@@ -132,6 +134,9 @@ class ChatWindow(QMainWindow):
         self.setWindowOpacity(0.90)
 
         self._tts = TextToSpeech(enabled=self.settings.voice.tts_enabled)
+        self._router: ModelRouter | None = None
+        self._retry_timer: QTimer | None = None
+        self._queued_goal: str | None = None
         self._agent_factory = agent_factory or self._default_agent_factory
         self._controller = AgentThreadController(self._agent_factory)
         self._connect_worker_signals()
@@ -159,8 +164,15 @@ class ChatWindow(QMainWindow):
         if prompt_first_run and not self.settings.ui.first_run_completed:
             QTimer.singleShot(0, self.show_first_run_dialog)
             QTimer.singleShot(100, self._show_permission_notices)
+        elif prompt_first_run:
+            QTimer.singleShot(100, self._show_low_ram_notice)
+
+    def _show_low_ram_notice(self) -> None:
+        if msg := check_low_ram_warning(1.5):
+            self.add_agent_bubble(msg)
 
     def _show_permission_notices(self) -> None:
+        self._show_low_ram_notice()
         for warning in check_platform_permissions():
             self.add_step_line(warning)
 
@@ -274,12 +286,30 @@ class ChatWindow(QMainWindow):
         vbox.addWidget(self._input_row)
         parent_layout.addWidget(container)
 
+    def _get_or_create_router(self) -> ModelRouter:
+        if self._router is None:
+            client = OpenRouterClient(self.settings.openrouter)
+            routes = (
+                [RouteEntry(r.provider, r.model) for r in self.settings.routes]
+                if self.settings.routes
+                else None
+            )
+            self._router = ModelRouter(
+                self.settings.openrouter,
+                client=client,
+                ollama_settings=self.settings.ollama,
+                custom_providers=self.settings.custom_providers,
+                routes=routes,
+                on_zdr_notice=self._controller.worker.notice_requested.emit,
+                on_ollama_hint=self._controller.worker.notice_requested.emit,
+            )
+        return self._router
+
     def _default_agent_factory(self, callbacks: AgentCallbacks) -> Agent:
-        client = OpenRouterClient(self.settings.openrouter)
-        router = ModelRouter(self.settings.openrouter, client=client)
+        router = self._get_or_create_router()
         planner = Planner(router)
         capturer = MssScreenCapturer(max_width=self.settings.agent.screenshot_max_width)
-        executor = Executor()
+        executor = Executor(move_duration=0.08, pause_s=0.02)
         return Agent(
             settings=self.settings,
             capturer=capturer,
@@ -292,6 +322,7 @@ class ChatWindow(QMainWindow):
         return VoiceService(
             self.settings.voice,
             self.settings.hotkeys,
+            is_speaking_fn=lambda: self._tts.is_speaking,
             on_listening=self._voice_bridge.listening_changed.emit,
             on_transcribing=self._voice_bridge.transcribing_changed.emit,
             on_text=self._voice_bridge.transcript_received.emit,
@@ -312,8 +343,10 @@ class ChatWindow(QMainWindow):
         w.hide_window_requested.connect(self._hide_for_action)
         w.show_window_requested.connect(self._show_after_action)
         w.model_updated.connect(self._on_model_updated)
+        w.models_unavailable.connect(self._on_models_unavailable)
         w.finished.connect(self._on_agent_finished)
-        w.error_occurred.connect(lambda err: self.add_agent_bubble(f"Error: {err}"))
+        w.error_occurred.connect(self._on_worker_error)
+        w.notice_requested.connect(self._on_notice)
 
     def _connect_voice_bridge(self) -> None:
         vb = self._voice_bridge
@@ -321,9 +354,70 @@ class ChatWindow(QMainWindow):
         vb.transcribing_changed.connect(self._on_transcribing_changed)
         vb.transcript_received.connect(self._on_voice_transcript)
         vb.command_received.connect(self._on_voice_command)
-        vb.error_occurred.connect(lambda err: self.add_step_line(f"Voice: {err}"))
+        vb.error_occurred.connect(self._on_voice_error)
         vb.emergency_stop_triggered.connect(self.stop_agent)
         vb.toggle_window_triggered.connect(self.toggle_visibility)
+
+    @Slot(str, str, float, str)
+    def _on_models_unavailable(
+        self, summary: str, details: str, recovery_s: float, goal: str
+    ) -> None:
+        self._queued_goal = goal
+        box = QFrame(self._chat_list)
+        box.setObjectName("NeedUserBox")
+        v = QVBoxLayout(box)
+        lbl = QLabel(summary, box)
+        lbl.setWordWrap(True)
+        v.addWidget(lbl)
+
+        details_lbl = QLabel(details, box)
+        details_lbl.setWordWrap(True)
+        details_lbl.setVisible(False)
+        v.addWidget(details_lbl)
+
+        row = QHBoxLayout()
+        det_btn = QPushButton("Details", box)
+        det_btn.setCheckable(True)
+        det_btn.toggled.connect(details_lbl.setVisible)
+        cancel_btn = QPushButton("Cancel", box)
+        row.addWidget(det_btn)
+        row.addWidget(cancel_btn)
+        v.addLayout(row)
+        self._insert_chat_widget(box)
+        self._tts.speak(summary)
+
+        if self._retry_timer is not None:
+            self._retry_timer.stop()
+        self._retry_timer = QTimer(self)
+        self._retry_timer.setSingleShot(True)
+        self._retry_timer.timeout.connect(self._retry_queued_goal)
+        self._retry_timer.start(max(1000, int(recovery_s * 1000)))
+        cancel_btn.clicked.connect(lambda: self._cancel_queued_retry(box))
+
+    def _cancel_queued_retry(self, box: QFrame) -> None:
+        self._queued_goal = None
+        if self._retry_timer is not None:
+            self._retry_timer.stop()
+        box.setVisible(False)
+
+    def _retry_queued_goal(self) -> None:
+        if self._queued_goal and not self._running:
+            goal = self._queued_goal
+            self._queued_goal = None
+            self.send_user_text(goal)
+
+    @Slot(str)
+    def _on_notice(self, msg: str) -> None:
+        self.add_agent_bubble(msg)
+
+    @Slot(str)
+    def _on_worker_error(self, err: str) -> None:
+        self.add_agent_bubble(f"Error: {err}")
+        self._tts.speak(f"Sorry, something went wrong: {err}")
+
+    @Slot(str)
+    def _on_voice_error(self, err: str) -> None:
+        self.add_step_line(f"Voice: {err}")
 
     def _format_status_text(self, status: str) -> str:
         short_model = self._current_model.split("/")[-1]
@@ -425,13 +519,18 @@ class ChatWindow(QMainWindow):
             self._submit_user_reply(text, add_bubble=False)
             return
         if self._running:
-            self.add_step_line("Agent is busy; press Stop to cancel current task.")
+            self._pending_goal = text
+            self.add_step_line("Switching to your new request...")
+            self._controller.worker.request_stop()
             return
 
         self._running = True
         self._stop_btn.setVisible(True)
         self.setWindowOpacity(1.0)
         self._set_status("Thinking")
+        if self._agent_factory == self._default_agent_factory and classify_intent(text) == "chat":
+            self._controller.run_text(text, self._get_or_create_router())
+            return
         self._controller.run(text)
 
     def _submit_user_reply(self, reply: str, add_bubble: bool = True) -> None:
@@ -453,20 +552,33 @@ class ChatWindow(QMainWindow):
         self._tts.speak(question)
 
     def _on_confirm_action(self, description: str) -> None:
+        self._tts.speak(description)
         dlg = ConfirmActionDialog(description, timeout_s=15, parent=self)
         self._active_confirm_dialog = dlg
         approved = dlg.exec() == QDialog.DialogCode.Accepted
         self._active_confirm_dialog = None
         self._controller.worker.provide_confirmation(approved)
 
-    def _on_agent_finished(self, _result: str) -> None:
+    def _on_agent_finished(self, result: str) -> None:
         self._running = False
         self._paused = False
         self._waiting_for_user = False
         self._need_user_box.setVisible(False)
         self._stop_btn.setVisible(False)
-        self._set_status("Idle")
         self.setWindowOpacity(0.90)
+        if self._pending_goal:
+            next_goal = self._pending_goal
+            self._pending_goal = None
+            self.send_user_text(next_goal)
+            return
+        if not result.startswith("Stopped") and not result.startswith("Error:"):
+            self._tts.speak("I am ready for the next task.")
+        idle_label = (
+            "Listening"
+            if self._voice_service.mode == "continuous" and self._voice_service.is_listening
+            else "Idle"
+        )
+        self._set_status(idle_label)
 
     def _hide_for_action(self) -> None:
         self.hide()
@@ -513,6 +625,13 @@ class ChatWindow(QMainWindow):
     def _on_transcribing_changed(self, active: bool) -> None:
         if active:
             self._set_status("Transcribing")
+        elif not self._running:
+            idle_label = (
+                "Listening"
+                if self._voice_service.mode == "continuous" and self._voice_service.is_listening
+                else "Idle"
+            )
+            self._set_status(idle_label)
 
     def _on_voice_transcript(self, text: str) -> None:
         self.send_user_text(text)
@@ -549,6 +668,7 @@ class ChatWindow(QMainWindow):
         dlg = SettingsDialog(self.settings, parent=self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self.settings = dlg.updated_settings()
+            self._router = None
             self._tts.enabled = self.settings.voice.tts_enabled
             self.setStyleSheet(build_stylesheet(self.settings.ui.theme))
             self._apply_window_flags()

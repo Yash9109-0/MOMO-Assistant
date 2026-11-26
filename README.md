@@ -74,6 +74,30 @@ See [docs/PLATFORM_NOTES.md](docs/PLATFORM_NOTES.md) for OS-specific permissions
 
 ---
 
+## Unlimited Free Mode with Ollama (Local)
+
+For **truly unlimited, zero-rate-limit, 100% private** desktop control, run a local vision model with [Ollama](https://ollama.com):
+
+1. Install Ollama from [https://ollama.com](https://ollama.com).
+2. Pull a local vision model:
+   ```bash
+   ollama pull gemma3:4b
+   # or for higher accuracy on stronger GPUs/CPUs:
+   ollama pull qwen2.5vl:7b
+   ```
+3. Start Ollama (`ollama serve` if not already running).
+4. ScreenPilot automatically detects Ollama on `http://localhost:11434` at startup and **prefers local Ollama vision models first**, falling back to OpenRouter free models only if needed. You can also test and benchmark your local model in **Settings → AI → Test Ollama / Benchmark local model**.
+
+### Hardware Profiles (`hardware_profile`)
+
+ScreenPilot defaults to the **`low_vram`** profile (tuned for 4 GB VRAM / 8 GB RAM systems such as Ryzen 5 + RTX 3050):
+- **Ollama model order**: `qwen2.5vl:3b` → `gemma3:4b`
+- **Ollama options**: `num_ctx: 3072`, `num_predict: 400`, `temperature: 0.1`, `keep_alive: 10m`, `screenshot_max_width: 960`
+- **Whisper**: `base.en` on `cpu` (`int8`) to preserve GPU VRAM for Ollama
+- **Auto-escalation**: If the local model outputs invalid JSON or repeats the same action twice in a row, that single step escalates to OpenRouter `:free` and then returns to local Ollama on the next step.
+
+---
+
 ## Voice Tips & Whisper Model Selection
 
 ScreenPilot runs `faster-whisper` locally on CPU (`compute_type: int8`):

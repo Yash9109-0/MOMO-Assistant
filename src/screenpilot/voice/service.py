@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import re
 import threading
 from collections.abc import Callable
@@ -35,9 +36,28 @@ def parse_local_command(text: str) -> LocalCommand | None:
     return _LOCAL_COMMANDS.get(normalized)
 
 
+_MOMO_ALIASES: frozenset[str] = frozenset({"momo", "moumo", "mumu", "moma", "mama", "moo"})
+
+
+def _token_matches(spoken: str, target: str) -> bool:
+    s = re.sub(r"[^\w]", "", spoken).lower()
+    t = re.sub(r"[^\w]", "", target).lower()
+    if not s or not t:
+        return False
+    if s == t:
+        return True
+    if t == "momo" and s in _MOMO_ALIASES:
+        return True
+    if t in ("hey", "hi") and s in ("hey", "hi", "he", "ok", "okay"):
+        return True
+    return difflib.SequenceMatcher(None, s, t).ratio() >= 0.72
+
+
 def apply_wake_word_filter(text: str, wake_word: str | None) -> str | None:
     """In continuous mode, require `wake_word` prefix and strip it from the command.
 
+    Tolerates punctuation and minor Whisper phonetic variations
+    (e.g. `"Hey, moumo, open Spotify"` or `"He mo mo ..."` matches `"hey momo"`).
     Returns `None` if `wake_word` is configured and not present at the start of `text`.
     """
     cleaned = text.strip()
@@ -46,12 +66,18 @@ def apply_wake_word_filter(text: str, wake_word: str | None) -> str | None:
     if not wake_word or not wake_word.strip():
         return cleaned
 
-    wake = wake_word.strip().lower()
-    lowered = cleaned.lower()
-    if not lowered.startswith(wake):
+    normalized = re.sub(r"\bmo[\s-]+mo\b", "momo", cleaned, flags=re.IGNORECASE)
+    target_tokens = wake_word.strip().lower().split()
+    word_matches = list(re.finditer(r"[^\s,.:;!?-]+", normalized))
+    if len(word_matches) < len(target_tokens):
         return None
 
-    remainder = cleaned[len(wake) :].lstrip(" ,.:;!?-")
+    for match_obj, target in zip(word_matches, target_tokens, strict=False):
+        if not _token_matches(match_obj.group(0), target):
+            return None
+
+    end_idx = word_matches[len(target_tokens) - 1].end()
+    remainder = normalized[end_idx:].lstrip(" ,.:;!?-")
     return remainder if remainder else None
 
 
@@ -67,6 +93,7 @@ class VoiceService:
         stt: SpeechToText | None = None,
         vad: VadSegmenter | None = None,
         enable_hotkeys: bool = True,
+        is_speaking_fn: Callable[[], bool] | None = None,
         on_listening: Callable[[bool], None] | None = None,
         on_transcribing: Callable[[bool], None] | None = None,
         on_text: Callable[[str], None] | None = None,
@@ -80,6 +107,7 @@ class VoiceService:
         self._hotkeys_settings = hotkeys_settings or HotkeysSettings()
         self._recorder: AudioRecorder = recorder or SoundDeviceRecorder()
         self._vad = vad or VadSegmenter()
+        self._is_speaking_fn = is_speaking_fn
         self._on_listening = on_listening
         self._on_transcribing = on_transcribing
         self._on_text = on_text
@@ -96,6 +124,7 @@ class VoiceService:
         self._running = False
         self._listening = False
         self._lock = threading.Lock()
+        self._transcribe_lock = threading.Lock()
         self._hotkeys: HotkeyManager | None = None
 
         if enable_hotkeys:
@@ -197,21 +226,25 @@ class VoiceService:
             self._transcribe_async(audio, apply_wake=False)
 
     def _on_continuous_chunk(self, chunk: np.ndarray) -> None:
+        if self._is_speaking_fn is not None and self._is_speaking_fn():
+            self._vad.reset()
+            return
         for utterance in self._vad.process_chunk(chunk):
             self._transcribe_async(utterance, apply_wake=True)
 
     def _transcribe_async(self, audio: np.ndarray, *, apply_wake: bool) -> None:
         def _worker() -> None:
-            if self._on_transcribing is not None:
-                self._on_transcribing(True)
-            try:
-                text = self._stt.transcribe(audio)
-                self.handle_transcript(text, apply_wake=apply_wake)
-            except Exception as exc:
-                self._emit_error(f"Transcription failed: {exc}")
-            finally:
+            with self._transcribe_lock:
                 if self._on_transcribing is not None:
-                    self._on_transcribing(False)
+                    self._on_transcribing(True)
+                try:
+                    text = self._stt.transcribe(audio)
+                    self.handle_transcript(text, apply_wake=apply_wake)
+                except Exception as exc:
+                    self._emit_error(f"Transcription failed: {exc}")
+                finally:
+                    if self._on_transcribing is not None:
+                        self._on_transcribing(False)
 
         threading.Thread(target=_worker, name="voice-stt", daemon=True).start()
 
@@ -220,6 +253,7 @@ class VoiceService:
         cleaned = text.strip()
         if not cleaned:
             return
+        logger.info("Voice heard: {!r}", cleaned)
 
         if cmd := parse_local_command(cleaned):
             if self._on_command is not None:

@@ -26,6 +26,7 @@ dependencies = [
     "webrtcvad-wheels>=2.0.14",
     "pyttsx3>=2.90",
     "keyring>=25.0.0",
+    "psutil>=6.0.0",
 ]
 
 [project.optional-dependencies]

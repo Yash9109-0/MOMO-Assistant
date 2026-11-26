@@ -8,15 +8,25 @@ import httpx
 import pytest
 from PIL import Image
 
-from screenpilot.config import OpenRouterSettings
-from screenpilot.llm.model_router import ModelRouter, fetch_free_vision_models
+from screenpilot.config import OllamaSettings, OpenRouterSettings
+from screenpilot.core.planner import Planner
+from screenpilot.llm.intent import classify_intent
+from screenpilot.llm.model_router import (
+    ZDR_NOTICE,
+    AllModelsFailedError,
+    ModelRouter,
+    RouteEntry,
+    fetch_free_vision_models,
+)
 from screenpilot.llm.openrouter_client import (
     OpenRouterAuthError,
     OpenRouterClient,
     OpenRouterResponseError,
     OpenRouterTimeoutError,
+    _parse_retry_after,
 )
 from screenpilot.llm.prompts import build_messages
+from screenpilot.llm.providers import OllamaProvider, benchmark_ollama_model
 from screenpilot.screen.capture import CapturedFrame
 
 
@@ -201,3 +211,226 @@ def test_build_messages_limits_history_and_attaches_single_image() -> None:
     assert "step 3" not in user_parts[0]["text"]
     assert user_parts[1]["type"] == "image_url"
     assert user_parts[1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+
+
+def test_parse_retry_after_milliseconds_header() -> None:
+    """Millisecond X-RateLimit-Reset headers are converted to seconds and capped."""
+    import time
+
+    future_ms = str(int((time.time() + 12.0) * 1000))
+    delay = _parse_retry_after(httpx.Headers({"x-ratelimit-reset": future_ms}))
+    assert delay is not None
+    assert 0.0 <= delay <= 30.0
+
+
+async def test_router_auto_discovers_more_free_models_on_exhaustion() -> None:
+    """When configured models all 429, ModelRouter fetches /models and tries discovered ones."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/models"):
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "model/c:free",
+                            "pricing": {"prompt": "0", "completion": "0"},
+                            "architecture": {"input_modalities": ["text", "image"]},
+                        }
+                    ]
+                },
+            )
+        body = json.loads(request.content.decode("utf-8"))
+        if body["model"] != "model/c:free":
+            return httpx.Response(429)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "recovered"}}]})
+
+    transport = httpx.MockTransport(handler)
+    cfg = _settings(models=["model/a:free", "model/b:free"], max_retries=0)
+    client = OpenRouterClient(cfg, transport=transport, sleep_fn=_noop_sleep)
+    router = ModelRouter(cfg, client=client)
+    try:
+        out = await router.chat([{"role": "user", "content": "hi"}])
+        assert out == "recovered"
+        assert router.last_working_model == "model/c:free"
+    finally:
+        await client.aclose()
+
+
+async def test_router_daily_limit_and_zdr_404_handling() -> None:
+    """Daily 429 cools down long; ZDR 404 disables model for session and fires notice once."""
+    notices: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": []})
+        body = json.loads(request.content.decode("utf-8"))
+        m = body["model"]
+        if m == "zdr/model:free":
+            return httpx.Response(
+                404,
+                json={"error": {"message": "ZDR violation (account settings)"}},
+            )
+        if m == "daily/model:free":
+            return httpx.Response(
+                429,
+                json={"error": {"message": "free-models-per-day limit exceeded"}},
+            )
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    transport = httpx.MockTransport(handler)
+    cfg = _settings(models=["zdr/model:free", "daily/model:free", "ok/model:free"], max_retries=0)
+    client = OpenRouterClient(cfg, transport=transport, sleep_fn=_noop_sleep)
+    router = ModelRouter(cfg, client=client, on_zdr_notice=notices.append)
+    try:
+        assert await router.chat([{"role": "user", "content": "hi"}]) == "ok"
+        assert notices == [ZDR_NOTICE]
+        assert ("openrouter", "zdr/model:free") in router._session_disabled
+        assert router._cooldown_until[("openrouter", "daily/model:free")] > 1000.0
+    finally:
+        await client.aclose()
+
+
+async def test_router_fallback_to_ollama_and_ollama_not_running() -> None:
+    """OpenRouter 429 falls back to local Ollama; Ollama not running degrades gracefully."""
+
+    def or_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, headers={"Retry-After": "15"})
+
+    def ollama_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": [{"name": "gemma3:4b"}]})
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": "local ollama reply"}}]}
+        )
+
+    or_client = OpenRouterClient(
+        _settings(models=["or/m:free"], max_retries=0),
+        transport=httpx.MockTransport(or_handler),
+        sleep_fn=_noop_sleep,
+    )
+    ollama = OllamaProvider(OllamaSettings(), transport=httpx.MockTransport(ollama_handler))
+    router = ModelRouter(
+        _settings(models=["or/m:free"], max_retries=0),
+        client=or_client,
+        ollama_provider=ollama,
+        routes=[RouteEntry("openrouter", "or/m:free"), RouteEntry("ollama", "gemma3:4b")],
+    )
+    try:
+        out = await router.chat([{"role": "user", "content": "hi"}])
+        assert out == "local ollama reply"
+        assert router.last_working_is_local is True
+    finally:
+        await or_client.aclose()
+        await ollama.aclose()
+
+    offline_ollama = OllamaProvider(
+        OllamaSettings(),
+        transport=httpx.MockTransport(
+            lambda req: (_ for _ in ()).throw(httpx.ConnectError("refused", request=req))
+        ),
+    )
+    assert await offline_ollama.is_running() is False
+    assert await offline_ollama.list_models() == []
+    await offline_ollama.aclose()
+
+
+async def test_router_all_down_then_auto_recovery() -> None:
+    """All providers down raises AllModelsFailedError with recovery time, then recovers."""
+    now = 1000.0
+    fail = True
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": []})
+        if fail:
+            return httpx.Response(429, headers={"Retry-After": "10"})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "back online"}}]})
+
+    cfg = _settings(models=["m/a:free"], max_retries=0)
+    client = OpenRouterClient(cfg, transport=httpx.MockTransport(handler), sleep_fn=_noop_sleep)
+    router = ModelRouter(cfg, client=client, clock=lambda: now)
+    try:
+        with pytest.raises(AllModelsFailedError) as exc_info:
+            await router.chat([{"role": "user", "content": "hi"}])
+        assert exc_info.value.earliest_recovery_s == pytest.approx(10.0, abs=1.0)
+
+        fail = False
+        now = 1011.0
+        assert await router.chat([{"role": "user", "content": "hi"}]) == "back online"
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("hi", "chat"),
+        ("are you free?", "chat"),
+        ("what can you do?", "chat"),
+        ("thanks!", "chat"),
+        ("open calculator and compute 12 times 12", "task"),
+        ("click the save button", "task"),
+        ("play spotify", "task"),
+    ],
+)
+def test_intent_classifier_cases(text: str, expected: str) -> None:
+    """Rule-based intent classifier separates casual chat from desktop tasks."""
+    assert classify_intent(text) == expected
+
+
+async def test_local_escalation_on_invalid_json_and_benchmark() -> None:
+    """Invalid JSON from local Ollama escalates that single step to OpenRouter."""
+
+    def ollama_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": [{"name": "qwen2.5vl:3b"}]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "not json"}}]})
+
+    def or_handler(_req: httpx.Request) -> httpx.Response:
+        valid = json.dumps(
+            {
+                "thought": "Cloud fallback.",
+                "status": "done",
+                "message": "Done via cloud.",
+                "actions": [],
+            }
+        )
+        return httpx.Response(200, json={"choices": [{"message": {"content": valid}}]})
+
+    ollama = OllamaProvider(OllamaSettings(), transport=httpx.MockTransport(ollama_handler))
+    or_client = OpenRouterClient(
+        _settings(models=["or/m:free"], max_retries=0),
+        transport=httpx.MockTransport(or_handler),
+        sleep_fn=_noop_sleep,
+    )
+    router = ModelRouter(
+        _settings(models=["or/m:free"], max_retries=0),
+        client=or_client,
+        ollama_provider=ollama,
+        routes=[RouteEntry("ollama", "qwen2.5vl:3b"), RouteEntry("openrouter", "or/m:free")],
+    )
+    planner = Planner(router)
+    frame = CapturedFrame(
+        image=Image.new("RGB", (320, 180)),
+        original_size=(320, 180),
+        scaled_size=(320, 180),
+        monitor_offset=(0, 0),
+        scale_factor=1.0,
+        timestamp=0.0,
+    )
+    try:
+        reply = await planner.plan("Test", frame, [])
+        assert reply.status == "done"
+        assert reply.message == "Done via cloud."
+    finally:
+        await or_client.aclose()
+        await ollama.aclose()
+
+    bench = await benchmark_ollama_model(
+        OllamaSettings(),
+        transport=httpx.MockTransport(ollama_handler),
+    )
+    assert bench["ok"] is True
+    assert bench["model"] == "qwen2.5vl:3b"
+    assert bench["valid_count"] == 0

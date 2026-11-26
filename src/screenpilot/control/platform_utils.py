@@ -241,6 +241,27 @@ APP_ALIASES: dict[str, dict[OSName, list[str]]] = {
 }
 
 
+def get_free_ram_gb() -> float:
+    """Return available system RAM in gigabytes using `psutil`."""
+    import psutil
+
+    return psutil.virtual_memory().available / (1024.0**3)
+
+
+def check_low_ram_warning(threshold_gb: float = 1.5) -> str | None:
+    """Return a warning message if free RAM is below `threshold_gb`, else `None`."""
+    try:
+        free_gb = get_free_ram_gb()
+    except Exception:
+        return None
+    if free_gb < threshold_gb:
+        return (
+            f"Low free RAM detected ({free_gb:.2f} GB available < {threshold_gb:.1f} GB). "
+            "Please close other applications for smooth local AI and voice performance."
+        )
+    return None
+
+
 def resolve_app_candidates(name: str, os_name: OSName | None = None) -> list[str]:
     """Resolve a friendly app name (e.g. `'chrome'`) to OS-specific launch candidates."""
     cleaned = name.strip()

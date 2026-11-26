@@ -90,8 +90,11 @@ def test_stt_lazy_load_and_transcribe() -> None:
 def test_wake_word_filter() -> None:
     """Continuous mode only passes transcripts starting with the configured wake word."""
     assert apply_wake_word_filter("Hey Pilot, open settings", "hey pilot") == "open settings"
-    assert apply_wake_word_filter("random background conversation", "hey pilot") is None
-    assert apply_wake_word_filter("hey pilot", "hey pilot") is None
+    assert apply_wake_word_filter("Hey Momo, open Spotify", "hey momo") == "open Spotify"
+    assert apply_wake_word_filter("Hey, Momo, open Spotify", "hey momo") == "open Spotify"
+    assert apply_wake_word_filter("He mo mo open Chrome", "hey momo") == "open Chrome"
+    assert apply_wake_word_filter("random background conversation", "hey momo") is None
+    assert apply_wake_word_filter("hey momo", "hey momo") is None
     assert apply_wake_word_filter("open settings", None) == "open settings"
 
 

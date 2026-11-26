@@ -27,10 +27,11 @@ class VadSegmenter:
         self,
         sample_rate: int = 16000,
         frame_ms: int = 30,
-        aggressiveness: int = 2,
-        silence_duration_s: float = 0.8,
+        aggressiveness: int = 3,
+        silence_duration_s: float = 0.45,
         min_utterance_s: float = 0.3,
         max_utterance_s: float = 30.0,
+        min_rms: float = 0.008,
         speech_detector: Callable[[bytes, int], bool] | None = None,
     ) -> None:
         if frame_ms not in (10, 20, 30):
@@ -41,6 +42,7 @@ class VadSegmenter:
         self.silence_frames_limit = max(1, round((silence_duration_s * 1000) / frame_ms))
         self.min_samples = round(min_utterance_s * sample_rate)
         self.max_samples = round(max_utterance_s * sample_rate)
+        self.min_rms = min_rms
 
         self._vad = webrtcvad.Vad(aggressiveness)
         self._speech_detector = speech_detector or self._vad.is_speech
@@ -93,7 +95,11 @@ class VadSegmenter:
         while offset + self.frame_samples <= len(buf):
             frame = buf[offset : offset + self.frame_samples]
             offset += self.frame_samples
-            is_speech = self._speech_detector(float32_to_pcm16(frame), self.sample_rate)
+            rms = float(np.sqrt(np.mean(np.square(frame))))
+            is_speech = (
+                rms >= self.min_rms
+                and self._speech_detector(float32_to_pcm16(frame), self.sample_rate)
+            )
 
             if is_speech:
                 self._in_speech = True
